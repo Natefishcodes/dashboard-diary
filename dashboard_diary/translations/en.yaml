@@ -1,0 +1,13 @@
+configuration:
+  repo:
+    name: Repository (SSH URL)
+    description: For example git@github.com:you/your-repo.git. Uses this app's own deploy key.
+  branch:
+    name: Export branch
+    description: Branch the app commits to. Never the repository's default branch; you merge it yourself.
+  interval_minutes:
+    name: Interval (minutes)
+    description: How often to export. A commit is made only when something in HA changed.
+  dry_run:
+    name: Dry run
+    description: Report what would be committed without committing or pushing.

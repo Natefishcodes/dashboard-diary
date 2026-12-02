@@ -1,0 +1,28 @@
+name: Dashboard Diary
+version: "0.1.0"
+slug: dashboard_diary
+description: >-
+  Keeps a diary of your dashboards and custom cards in git: hourly commits to a branch you merge,
+  with private values hidden. Never force-pushes.
+url: https://github.com/Natefishcodes/dashboard-diary/tree/main/dashboard_diary
+arch:
+  - aarch64
+  - amd64
+init: true
+startup: application
+boot: auto
+stdin: true
+homeassistant_api: true
+map:
+  - type: app_config
+    read_only: false
+options:
+  repo: ""
+  branch: ha-live
+  interval_minutes: 60
+  dry_run: true
+schema:
+  repo: str?
+  branch: str
+  interval_minutes: int(5,1440)
+  dry_run: bool
