@@ -4,14 +4,16 @@
 Each run, in a clone kept in /data/repo:
   1. fetch; check out the export branch and fast-forward it to origin (never reset over remote commits)
   2. merge the remote default branch in, so the repo's own tooling stays current
-  3. build the export bundle over the Core WebSocket API (read-only)
-  4. copy /config/private_map.json to tools/private_map.json (must be gitignored by the repo)
-  5. run the repo's tools/split_export.py on the bundle
+  3. copy /config/private_map.json to tools/private_map.json (must be gitignored by the repo)
+  4. if the repo has tools/config_export.py (and export_config is on), run it: it reads automations,
+     scripts, helpers and so on from HA and writes them into the clone. New private values it adds to
+     tools/private_map.json are saved back to /config/private_map.json (never to git)
+  5. build the dashboard bundle over the Core WebSocket API (read-only) and run tools/split_export.py on it
   6. scrub gate: abort if any changed file contains any private_map key
   7. nothing changed -> done; otherwise commit and do a plain `git push` (never forced)
 Any failure raises a Home Assistant persistent notification.
 """
-import json, os, queue, shutil, subprocess, sys, threading, urllib.request
+import hashlib, json, os, queue, re, shutil, subprocess, sys, threading, urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +31,9 @@ BUNDLE = DATA / "bundle.json"
 MAP_FILE = CONFIG / "private_map.json"
 WS_URL = os.environ.get("HA_EXPORT_WS_URL", "ws://supervisor/core/websocket")
 API_URL = os.environ.get("HA_EXPORT_API_URL", "http://supervisor/core/api")
+# Home Assistant's own config folder, mapped read-only (config.yaml: homeassistant_config)
+CONFIGURATION_YAML = os.environ.get("HA_EXPORT_CONFIGURATION_YAML", "/homeassistant/configuration.yaml")
+CONFIG_EXPORTER = "tools/config_export.py"
 NOTIFY_ID = "dashboard_diary"
 # GitHub's published host key (https://api.github.com/meta), pinned so the first connection
 # can't be intercepted. Other hosts are trusted on first use.
@@ -46,6 +51,15 @@ def scrub(text):
     for real, token in sorted(private.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(real, token)
     return text
+
+
+def leaks(text, real):
+    """Does text still hold this private value? A value made only of letters (a name) counts when it
+    stands as a word, or with a plural s ("Sam", "sams_room"), not inside a longer word ("Samuel",
+    "sesame"); anything else counts wherever it appears."""
+    if real.isalpha():
+        return re.search(r"(?<![A-Za-z])%s(?=s?(?![A-Za-z]))" % re.escape(real), text) is not None
+    return real in text
 
 
 def log(msg):
@@ -83,6 +97,7 @@ def options():
         "branch": (o.get("branch") or "ha-live").strip(),
         "interval_minutes": int(o.get("interval_minutes") or 60),
         "dry_run": bool(o.get("dry_run", True)),
+        "export_config": bool(o.get("export_config", True)),
     }
 
 
@@ -115,11 +130,47 @@ def load_map():
         private = {}
         raise Abort(f"{MAP_FILE.name} is missing: copy the repo's tools/private_map.json into this app's "
                     "config folder (app_configs/<this app>/ on the host). Without it real names would be exported.")
-    data = json.loads(MAP_FILE.read_text())
-    if not isinstance(data, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in data.items()):
-        raise Abort(f"{MAP_FILE.name} must be a JSON object of real value -> placeholder")
-    private = data
+    private = read_map(MAP_FILE)
     log(f"private map: {len(private)} entries loaded")
+
+
+def read_map(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in data.items()):
+        raise Abort(f"{path.name} must be a JSON object of real value -> placeholder")
+    return data
+
+
+def run_config_export(o):
+    """Run the repo's own tools/config_export.py in the clone, against HA through the Supervisor."""
+    global private
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if not token:
+        raise Abort("no SUPERVISOR_TOKEN; is homeassistant_api enabled?")
+    env = {**os.environ, "HA_URL": API_URL[:-len("/api")] if API_URL.endswith("/api") else API_URL,
+           "HA_TOKEN": token, "HA_WS_URL": WS_URL, "HA_CONFIGURATION_YAML": CONFIGURATION_YAML}
+    log(f"running {CONFIG_EXPORTER}")
+    r = subprocess.run([sys.executable, CONFIG_EXPORTER], cwd=REPO, env=env, capture_output=True, text=True,
+                       timeout=900)
+    for line in r.stdout.splitlines():
+        log("  " + line)
+    if r.returncode != 0:
+        raise Abort(f"{CONFIG_EXPORTER} stopped, so nothing was committed:\n"
+                    f"{scrub((r.stdout + r.stderr).strip()[-1500:])}")
+    # the exporter may have tokenised new private values: keep them, in this app's config folder only
+    new = read_map(REPO / "tools" / "private_map.json")
+    if any(new.get(k) != v for k, v in private.items()):
+        raise Abort(f"{CONFIG_EXPORTER} changed or dropped existing private map entries; refusing to continue")
+    added = len(new) - len(private)
+    if added:
+        if o["dry_run"]:
+            log(f"private map: {added} new entries found (dry run: not saved)")
+        else:
+            tmp = MAP_FILE.with_name(MAP_FILE.name + ".tmp")
+            shutil.copyfile(REPO / "tools" / "private_map.json", tmp)
+            os.replace(tmp, MAP_FILE)
+            log(f"private map: {added} new entries saved to this app's {MAP_FILE.name} ({len(new)} in all)")
+    private = new
 
 
 def check_remote(repo):
@@ -127,6 +178,16 @@ def check_remote(repo):
     if r.returncode != 0:
         raise Abort(f"git ls-remote failed:\n{(r.stderr or r.stdout).strip()}")
     log(f"git ls-remote ok: {len(r.stdout.splitlines())} branches on the remote")
+
+
+def new_path_part(f, known):
+    """The part of a path the default branch doesn't have yet. Folder and file names already on the
+    default branch were committed there on purpose, so only the rest of the path is checked."""
+    parts = f.split("/")
+    for i in range(len(parts), 0, -1):
+        if "/".join(parts[:i]) in known:
+            return "/".join(parts[i:])
+    return f
 
 
 def changed_files():
@@ -199,6 +260,21 @@ def run_export(o):
         if not (REPO / f).exists():
             raise Abort(f"the repository has no {f}; this app needs the repo's split tooling")
 
+    dest = REPO / "tools" / "private_map.json"
+    shutil.copyfile(MAP_FILE, dest)
+    if git("check-ignore", "-q", "tools/private_map.json", check=False).returncode != 0:
+        dest.unlink()
+        raise Abort("tools/private_map.json is not gitignored in the repository; refusing to continue")
+
+    if o["export_config"] and (REPO / CONFIG_EXPORTER).exists():
+        try:
+            run_config_export(o)
+        except Exception:
+            tidy_clone()
+            raise
+    elif o["export_config"]:
+        log(f"the repository has no {CONFIG_EXPORTER}; exporting dashboards only")
+
     token = os.environ.get("SUPERVISOR_TOKEN")
     if os.environ.get("HA_EXPORT_BUNDLE"):  # local testing only
         shutil.copyfile(os.environ["HA_EXPORT_BUNDLE"], BUNDLE)
@@ -209,12 +285,6 @@ def run_export(o):
         BUNDLE.write_text(json.dumps(bundle, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
     b = json.loads(BUNDLE.read_text())
     log(f"bundle: {len(b['dashboards'])} dashboards, {len(b['resources'])} resources")
-
-    dest = REPO / "tools" / "private_map.json"
-    shutil.copyfile(MAP_FILE, dest)
-    if git("check-ignore", "-q", "tools/private_map.json", check=False).returncode != 0:
-        dest.unlink()
-        raise Abort("tools/private_map.json is not gitignored in the repository; refusing to continue")
 
     r = subprocess.run([sys.executable, "tools/split_export.py", str(BUNDLE)], cwd=REPO, capture_output=True, text=True)
     for line in r.stdout.splitlines():
@@ -230,11 +300,13 @@ def run_export(o):
         dismiss(NOTIFY_ID + "_warning")
 
     files = changed_files()
+    known = set(git("ls-tree", "-r", "-t", "-z", "--name-only", default).stdout.split("\0"))
     hits = []
     for f in files:
         p = REPO / f
         text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-        if any(k in text or k in f for k in private):
+        path = new_path_part(f, known)
+        if any(leaks(text, k) or leaks(path, k) for k in private):
             hits.append(f)
     log(f"scrub gate: {len(files)} changed files checked, {len(hits)} with private values")
     if hits:
@@ -250,8 +322,10 @@ def run_export(o):
     areas = sorted({f.split("/")[1] if f.startswith("areas/") and f.count("/") > 1 else f.split("/")[0] for f in files})
     if o["dry_run"]:
         log(f"dry run: would commit {len(files)} files ({', '.join(areas)}); not committing or pushing")
-        for f in files:
-            log("  would commit " + f)
+        for f in files:  # a short hash of the (already scrubbed) file, to compare with a local run
+            p = REPO / f
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p.is_file() else "deleted"
+            log(f"  would commit {f}  {digest}")
         tidy_clone()
         return
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

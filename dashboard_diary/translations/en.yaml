@@ -11,3 +11,6 @@ configuration:
   dry_run:
     name: Dry run
     description: Report what would be committed without committing or pushing.
+  export_config:
+    name: Export automations and settings
+    description: Also run the repository's tools/config_export.py, if it has one (automations, scripts, helpers, configuration.yaml).
