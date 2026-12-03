@@ -1,9 +1,9 @@
 name: Dashboard Diary
-version: "0.2.0"
+version: "0.3.0"
 slug: dashboard_diary
 description: >-
   Keeps a diary of your dashboards, custom cards, automations and scripts in git: hourly commits to
-  a branch you merge, with private values hidden. Never force-pushes.
+  a history branch, with private values hidden. Never force-pushes.
 url: https://github.com/Natefishcodes/dashboard-diary/tree/main/dashboard_diary
 arch:
   - aarch64

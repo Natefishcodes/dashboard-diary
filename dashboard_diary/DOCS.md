@@ -17,7 +17,9 @@ layout on the export branch is exactly what that script writes.
 1. Fetches the repository into its own clone (`/data/repo`).
 2. Checks out the export branch (created from the default branch the first time) and fast-forwards it
    to the remote. If it can't fast-forward, it stops and notifies you. It never resets over remote commits.
-3. Merges the default branch into the export branch so the tooling stays current. A conflict stops the run.
+3. Lays the default branch's `tools/` folder over the clone, so the newest tooling runs. It does not
+   merge the default branch: the export branch is Home Assistant's own history, so a change made on
+   both sides can never stop the export. `tools/` is put back before anything is committed.
 4. Copies `private_map.json` from this app's config folder into the clone (where it is gitignored).
 5. If the repository has `tools/config_export.py` and **Export automations and settings** is on,
    runs it (see [Config exporter](#config-exporter)).
@@ -82,11 +84,15 @@ What the app expects from it:
   like any other, and a non-zero exit stops the whole run with nothing committed.
 - It may add new `{{PLACEHOLDERS}}` to `tools/private_map.json`. The app then saves the larger map
   back to its own config folder (not in a dry run), so the next run and your restores know them.
-  It refuses a map in which an existing entry changed or disappeared. Copy the map back from the
-  app's config folder to your computer now and then, so both sides hand out the same placeholders.
+  It refuses a map in which an existing entry changed or disappeared. The app's copy is the one to
+  keep: if you ever run the exporter somewhere else, start from a copy of it.
 - It reads from Home Assistant and never changes anything there.
+- It uses Home Assistant's own APIs only. The app has no Supervisor API access (`hassio_api` is
+  off), so `supervisor/api` calls (apps, OS and board info) are refused. A full Home Assistant
+  backup covers those.
 
 Turn **Export automations and settings** off to export dashboards only.
+
 ## Export now
 
 Call the `hassio.app_stdin` action (it was called `hassio.addon_stdin` before apps were renamed):
@@ -98,11 +104,12 @@ data:
   input: export
 ```
 
-## Accepting changes
+## The export branch
 
-The export branch shows how Home Assistant differs from your default branch. Merge it (for example
-with a pull request) when you want to accept the changes. If you change cards in the repository,
-push them to Home Assistant before the next export, or the export branch will show HA's older copy.
+The export branch is a history of Home Assistant itself: each commit is what changed in HA since the
+last one. The app never merges your default branch into it, so it never stops on a conflict. Merging
+it into your default branch is up to you and optional. If you change a card in the repository, push
+it to Home Assistant; the next export records it on the export branch.
 
 ## Where things are kept
 

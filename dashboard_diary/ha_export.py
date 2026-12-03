@@ -2,8 +2,10 @@
 """Dashboard Diary: push Lovelace dashboards and inline cards to a git branch on a schedule.
 
 Each run, in a clone kept in /data/repo:
-  1. fetch; check out the export branch and fast-forward it to origin (never reset over remote commits)
-  2. merge the remote default branch in, so the repo's own tooling stays current
+  1. fetch; check out the export branch and fast-forward it to origin (never reset over remote commits).
+     The default branch is never merged in: the export branch is Home Assistant's own history
+  2. lay the default branch's tools/ over the working tree, so the newest tooling runs (it is put back
+     before anything is committed)
   3. copy /config/private_map.json to tools/private_map.json (must be gitignored by the repo)
   4. if the repo has tools/config_export.py (and export_config is on), run it: it reads automations,
      scripts, helpers and so on from HA and writes them into the clone. New private values it adds to
@@ -207,7 +209,8 @@ def tidy_clone():
     """Leave the add-on's own clone clean: finish nothing half-done from an earlier aborted run.
     Only local, uncommitted state is discarded; commits (local or remote) are never touched."""
     if (REPO / ".git" / "MERGE_HEAD").exists():
-        git("merge", "--abort", check=False)
+        git("merge", "--abort", check=False)  # left by versions before 0.3.0, which merged the default branch
+    git("reset", "--quiet", check=False)  # unstage only (e.g. the tools/ overlay); HEAD does not move
     git("checkout", "--", ".", check=False)
     git("clean", "-fdq", check=False)  # untracked, not ignored: leftovers of an aborted split
 
@@ -243,12 +246,22 @@ def prepare(o):
         if r.returncode != 0:
             raise Abort(f"local {b} and origin/{b} have diverged; not resetting over remote commits. "
                         f"Fix the branch on GitHub (or delete this app's /data/repo to re-clone).\n{r.stderr.strip()}")
-    r = git("merge", "--no-edit", "--quiet", "-m", f"Merge {default} into {b}", default, check=False)
-    if r.returncode != 0:
-        git("merge", "--abort", check=False)
-        raise Abort(f"merging {default} into {b} conflicts; merge it by hand, then the export resumes.\n"
-                    f"{(r.stdout + r.stderr).strip()}")
     return default
+
+
+def overlay_tools(default):
+    """Use the default branch's tools/ for this run without merging the default branch."""
+    if git("cat-file", "-e", f"{default}:tools", check=False).returncode != 0:
+        raise Abort(f"{default} has no tools/ folder; this app needs the repo's split tooling")
+    git("checkout", default, "--", "tools")
+
+
+def drop_tools_overlay():
+    """Put tools/ back as the export branch has it, so a commit only ever holds what HA changed.
+    Ignored files (tools/private_map.json) are left alone."""
+    git("reset", "--quiet", "--", "tools", check=False)
+    git("checkout", "--", "tools", check=False)
+    git("clean", "-fdq", "--", "tools", check=False)
 
 
 def run_export(o):
@@ -256,14 +269,17 @@ def run_export(o):
         raise Abort("set the 'repo' option to the SSH URL of your repository, e.g. git@github.com:you/your-repo.git")
     load_map()
     default = prepare(o)
+    overlay_tools(default)
     for f in ("tools/split_export.py", "tools/areas.json"):
         if not (REPO / f).exists():
+            tidy_clone()
             raise Abort(f"the repository has no {f}; this app needs the repo's split tooling")
 
     dest = REPO / "tools" / "private_map.json"
     shutil.copyfile(MAP_FILE, dest)
     if git("check-ignore", "-q", "tools/private_map.json", check=False).returncode != 0:
         dest.unlink()
+        tidy_clone()
         raise Abort("tools/private_map.json is not gitignored in the repository; refusing to continue")
 
     if o["export_config"] and (REPO / CONFIG_EXPORTER).exists():
@@ -289,7 +305,9 @@ def run_export(o):
     r = subprocess.run([sys.executable, "tools/split_export.py", str(BUNDLE)], cwd=REPO, capture_output=True, text=True)
     for line in r.stdout.splitlines():
         log("  " + line)
+    drop_tools_overlay()
     if r.returncode != 0:
+        tidy_clone()
         raise Abort(f"split_export.py failed:\n{r.stderr.strip()[-1500:]}")
     unmapped = [scrub(l) for l in r.stdout.splitlines() if l.startswith("!!")]
     if unmapped:
@@ -347,8 +365,7 @@ def push_pending(o, default):
     r = git("push", "--quiet", "origin", f"HEAD:refs/heads/{b}", check=False)  # never forced
     if r.returncode != 0:
         raise Abort(f"push to {b} failed; commit {head} is kept and the next run tries again:\n{r.stderr.strip()}")
-    log(f"pushed {head} to {b} ({pending} new commit{'s' if pending != '1' else ''}); merge {b} into "
-        f"{default.split('/', 1)[1]} on GitHub to accept")
+    log(f"pushed {head} to {b} ({pending} new commit{'s' if pending != '1' else ''})")
 
 
 def run_once(o, state):

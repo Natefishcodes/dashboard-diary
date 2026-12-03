@@ -4,9 +4,9 @@ A Home Assistant app that keeps a diary of your dashboards in git.
 
 Every hour it reads your Lovelace dashboards and inline custom cards (and, if your repository has a
 `tools/config_export.py`, your automations, scripts and settings), swaps private values (names,
-LAN addresses, anything you list) for `{{PLACEHOLDERS}}`, and commits whatever changed to a branch of
-your repository. You read the diff and merge it when you're happy. Nothing is ever force-pushed, and it
-never writes to your main branch.
+LAN addresses, anything you list) for `{{PLACEHOLDERS}}`, and commits whatever changed to
+its own branch of your repository, so you get a readable history of every change. Nothing is ever
+force-pushed, and it never writes to your main branch.
 
 - **Read-only towards Home Assistant.** It only reads dashboards, their configs and resources (and whatever your own config exporter reads); its view of Home Assistant's config folder is read-only.
 - **Private values stay home.** A scrub gate checks every changed file before each commit and aborts if a real value slipped through.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- The export branch is now Home Assistant's own history: the app no longer merges the default branch
+  into it, so a card changed both in the repository and in HA can't stop the export any more. Each
+  run uses the default branch's `tools/` (laid over the clone and put back before committing), so
+  tooling updates still apply without a merge.
+- Docs: the app has no Supervisor API access, so a config exporter should use Home Assistant's own
+  APIs only. The app's `private_map.json` is the copy to keep.
+
 ## 0.2.0
 
 - Also runs the repository's own `tools/config_export.py` when it has one (new option `export_config`,
